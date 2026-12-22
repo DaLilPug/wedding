@@ -1,7 +1,9 @@
 name: Keep Supabase awake
 
 # Free-tier Supabase projects pause after about 7 days without traffic.
-# One small query a day keeps the RSVP database live with a wide margin.
+# Their docs say "a few user requests to the database each day" keep one awake.
+# One query a day was not enough: every run passed, and Supabase still sent a
+# pause warning on 2026-12-22. So this now runs 4 times a day, 5 queries a run.
 #
 # The project paused on 2026-09-24 despite a "successful" ping two days
 # earlier. The old step never checked the HTTP code, so a rejected ping
@@ -13,7 +15,7 @@ name: Keep Supabase awake
 # date stamp, which counts as activity and keeps the schedule alive.
 on:
   schedule:
-    - cron: "17 14 * * *"
+    - cron: "17 2,8,14,20 * * *"
   workflow_dispatch:
 
 permissions:
@@ -37,16 +39,19 @@ jobs:
       - name: Commit the monthly activity stamp
         if: steps.day.outputs.stamp == 'yes'
         run: |
-          date -u +"%Y-%m-%d %H:%M UTC" > .github/keepalive-stamp.txt
+          date -u +"%Y-%m-%d" > .github/keepalive-stamp.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .github/keepalive-stamp.txt
+          # Several runs share a day; only the first one has anything to commit.
+          if git diff --cached --quiet; then exit 0; fi
           git commit -m "Keepalive: monthly activity stamp"
           git push
 
       - name: Ping search_party RPC
         run: |
-          for attempt in 1 2 3 4 5; do
+          ok=0
+          for attempt in $(seq 1 10); do
             code=$(curl -sS -o body.txt -w "%{http_code}" --max-time 30 -X POST \
               "https://ugweqscwfbxsdecgruqw.supabase.co/rest/v1/rpc/search_party" \
               -H "apikey: ${SUPABASE_ANON_KEY}" \
@@ -54,11 +59,16 @@ jobs:
               -H "Content-Type: application/json" \
               -d '{"q":"keepalive-ping"}') || code=000
             echo "attempt ${attempt}: HTTP ${code}"
-            if [ "${code}" = "200" ]; then exit 0; fi
+            if [ "${code}" = "200" ]; then
+              ok=$((ok + 1))
+              if [ "${ok}" -ge 5 ]; then exit 0; fi
+              sleep 5
+              continue
+            fi
             cat body.txt 2>/dev/null || true
             sleep 60
           done
-          echo "::error::Supabase did not answer the keepalive ping after 5 tries. The RSVP database may be pausing - check the dashboard."
+          echo "::error::Supabase answered only ${ok} of the 5 keepalive queries in 10 tries. The RSVP database may be pausing - check the dashboard."
           exit 1
         env:
           # anon key is public by design (also shipped in js/config.js)
